@@ -21,22 +21,22 @@ from tools.skill import load_skill
 #   3. 简单：不需要数据库、不需要网络
 
 
+# ============= 队友消息总线 =============
 class MessageBus:
     def __init__(self, inbox_dir: Path):
         self.dir = inbox_dir
         self.dir.mkdir(parents=True, exist_ok=True)
 
+    # 发送消息
     def send(self, sender: str, to: str, content: str, msg_type: str = "message", extra: dict = None) -> str:
         """
         向指定队友发送消息。
-
         Args:
             sender: 发送者名称
             to: 接收者名称
             content: 消息内容
             msg_type: 消息类型（message/broadcast/system）
             extra: 额外字段
-
         Returns:
             发送成功的提示字符串
         """
@@ -49,18 +49,27 @@ class MessageBus:
         if extra:
             msg.update(extra)
 
+        # 写入文件
         path = self.dir / f"{to}.jsonl"
+        #"a" = append 追加模式→ 不会覆盖原有内容，只会在后面加一行
+        #as f = 给打开的文件起一个小名，叫 f
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        return f"📨 {sender} → {to}: {content[:60]}"
+        return f"{sender} → {to}: {content[:60]}"
 
+
+    # 广播
+    """
+    sender：谁发的（比如 lead）
+    content：发什么内容
+    msg_type：消息类型（默认广播）
+    """
     def broadcast(self, sender: str, content: str, msg_type: str = "broadcast") -> str:
         """
         向团队内除发送者外的所有成员广播消息。
-
         先读取 team config 获取成员列表，然后逐个发送。
         """
-        # 延迟导入避免循环依赖
+        # 延迟导入避免循环依赖,读取team config
         from tools.team import TEAM
 
         members = TEAM.list_members()
@@ -69,15 +78,16 @@ class MessageBus:
             if m["name"] != sender:
                 self.send(sender, m["name"], content, msg_type)
                 count += 1
-        return f"📢 {sender} 广播给 {count} 人: {content[:60]}"
+        return f" {sender} 广播给 {count} 人: {content[:60]}"
 
+
+
+    # 读取收件箱
     def read_inbox(self, name: str) -> str:
         """
         读取并清空指定队友的收件箱。
-
         Args:
             name: 队友名称
-
         Returns:
             收件箱内容的 JSON 字符串。空收件箱返回 "[]"。
         """
@@ -104,10 +114,10 @@ class MessageBus:
 
 
 # ==================== 队友管理器 ====================
-#
+# AI 团队的人事处 + 花名册管理员
 # 维护团队名册（config.json）和队友生命周期。
 # 每个队友在独立的守护线程中运行自己的 agent loop。
-#
+# 管理一群 AI 队友：谁在团队里、状态是什么、线程是否活着、配置存在哪里。
 # config.json 格式：
 # {
 #   "members": [
@@ -117,85 +127,110 @@ class MessageBus:
 # }
 
 
+# 类定义：队友管理器
 class TeammateManager:
+    """
+    给团队建个文件夹
+    加载花名册
+    准备好存线程、停止标记、锁
+    """
     def __init__(self, team_dir: Path):
-        self.dir = team_dir
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.config_path = self.dir / "config.json"
-        self.config = self._load_config()
+        self.dir = team_dir # 团队文件夹（.team）
+        self.dir.mkdir(parents=True, exist_ok=True) #没有就创建
+        self.config_path = self.dir / "config.json" # 花名册路径：.team/config.json
+        self.config = self._load_config()           # 加载花名册
         # 存活的线程引用 {name: Thread}
-        self.threads = {}
+        self.threads = {}                           # 存活着的线程（谁在后台跑）
         # 停止标志 {name: bool}，用于优雅关闭
         self._stop_flags = {}
         # 线程锁：保护 config 和 threads 的并发访问
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()               # 一把锁！防止多线程改数据混乱
 
+
+    #加载花名册,开机时把团队成员读进来
     def _load_config(self) -> dict:
         if self.config_path.exists():
+            #读取并转成json,读 config.json
             return json.loads(self.config_path.read_text(encoding="utf-8"))
         return {"members": []}
 
+    #保存花名册（写回 config.json）
+    #新增 / 删除队友时保存到磁盘
     def _save_config(self):
         self.config_path.write_text(
             json.dumps(self.config, indent=2, ensure_ascii=False),
             encoding="utf-8"
         )
-
+    #根据名字找队友
     def _find_member(self, name: str) -> dict:
         for m in self.config["members"]:
             if m["name"] == name:
                 return m
         return None
 
-    # ---------- 生命周期管理 ----------
 
+
+
+    # ---------- 生命周期管理 ----------
+    #招人、开除、关闭
+
+
+    #创建队友 → 写进花名册 → 启动一个独立线程让 AI 在后台一直跑
     def spawn(self, name: str, role: str, prompt: str) -> str:
         """
         创建新队友并启动其 agent loop。
-
         Args:
             name: 队友名称（唯一标识）
             role: 角色描述（如 coder, tester, reviewer）
             prompt: 初始指令/任务描述
-
         Returns:
             创建成功的提示字符串
         """
+        # 加锁！ 防止同时创建多人导致花名册错乱
         with self._lock:
             if self._find_member(name):
                 return f"队友 '{name}' 已存在"
-
             member = {
                 "name": name,
                 "role": role,
                 "status": "working",
                 "created_at": time.time(),
             }
+            #把队友信息写入 config.json 就是在花名册持久化保存！重启程序还在
             self.config["members"].append(member)
             self._save_config()
+            #给这个新队友设置：“不要停止，继续运行”
             self._stop_flags[name] = False
 
         # 启动守护线程运行队友的 agent loop
+        #thread = threading.Thread创建一个新线程（相当于给 AI 开一个独立后台房间）
+        #跑循环，传参数，开守护线程，主程序关掉，这个 AI 也自动关掉
         thread = threading.Thread(
             target=self._teammate_loop,
             args=(name, role, prompt),
             daemon=True,
         )
+        #启动线程
         thread.start()
+        #创建一个新线程 → 在后台运行这个 AI 的独立思考循环
         self.threads[name] = thread
-        return f"🚀 队友 '{name}' 已创建（角色: {role}）"
+        return f" 队友 '{name}' 已创建（角色: {role}）"
 
+    # 让 AI 队友安全下班
     def shutdown(self, name: str) -> str:
         """请求队友优雅关闭（设置停止标志）。"""
         with self._lock:
             member = self._find_member(name)
             if not member:
                 return f"队友 '{name}' 不存在"
+            #停止标记设为 True，告诉这个 AI 线程：下一轮循环请停止
             self._stop_flags[name] = True
+            #状态设为 shutdown，已关闭
             member["status"] = "shutdown"
             self._save_config()
-        return f"🛑 队友 '{name}' 已请求关闭"
+        return f" 队友 '{name}' 已请求关闭"
 
+    # 删除开除队友
     def remove(self, name: str) -> str:
         """从名册中移除队友。"""
         with self._lock:
@@ -205,33 +240,37 @@ class TeammateManager:
             self.config["members"] = [m for m in self.config["members"] if m["name"] != name]
             self._save_config()
             self._stop_flags[name] = True
-        return f"🗑 队友 '{name}' 已移除"
+        return f" 队友 '{name}' 已移除"
+
 
     # ---------- 查询 ----------
-
+    #列出所有队友
     def list_members(self) -> list:
         """返回当前所有成员列表（副本）。"""
         return list(self.config.get("members", []))
-
+    #生成团队名册
     def list_team(self) -> str:
         """生成人类可读的团队名册。"""
         members = self.config.get("members", [])
         if not members:
             return "暂无队友"
 
-        lines = ["\n👥 团队名册:", "-" * 40]
+        lines = ["\n 团队名册:", "-" * 40]
         for m in members:
             status_icon = {
                 "working": "🟢",
                 "idle": "🟡",
                 "shutdown": "🔴",
             }.get(m.get("status", "idle"), "⚪")
+            # 状态图标
             lines.append(f"{status_icon} {m['name']} ({m['role']}) — {m.get('status', 'idle')}")
         return "\n".join(lines)
 
+    #获取队友状态
     def get_status(self, name: str) -> str:
         """获取单个队友的状态。"""
         member = self._find_member(name)
+        # 没有这个队友
         if not member:
             return f"队友 '{name}' 不存在"
         return f"[{name}] 角色: {member['role']}, 状态: {member['status']}"
@@ -246,6 +285,7 @@ class TeammateManager:
     #
     # 每轮 LLM 调用前自动检查收件箱，将新消息注入上下文。
 
+    # 队友的 LLM 模型
     def _teammate_loop(self, name: str, role: str, prompt: str):
         """队友的独立 agent loop（在守护线程中运行）。"""
         client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=BASE_URL)
@@ -328,6 +368,7 @@ class TeammateManager:
 
         # 循环结束，标记为空闲
         with self._lock:
+            # 标记为空闲
             member = self._find_member(name)
             if member and member["status"] != "shutdown":
                 member["status"] = "idle"
