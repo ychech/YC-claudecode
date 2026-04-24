@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "subject": "项目设置",
+  "description": "完成项目的基础设置，包括环境配置、依赖安装、项目结构搭建等",
+  "status": "pending",
+  "blockedBy": [],
+  "owner": ""
+}

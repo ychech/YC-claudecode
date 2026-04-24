@@ -1,0 +1,10 @@
+{
+  "id": 2,
+  "subject": "编写代码",
+  "description": "实现核心功能代码，包括主要模块、业务逻辑和接口实现",
+  "status": "pending",
+  "blockedBy": [
+    1
+  ],
+  "owner": ""
+}
