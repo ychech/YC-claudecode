@@ -183,6 +183,13 @@ if __name__ == "__main__":
 
     show_yc_welcome()
 
+    # 检查 API Key
+    if not DEEPSEEK_API_KEY:
+        print(f"{RED}⚠  未设置 DEEPSEEK_API_KEY{RESET}")
+        print(f"{GRAY}   请创建 .env 文件并添加: DEEPSEEK_API_KEY=your_key{RESET}")
+        print(f"{GRAY}   或直接设置环境变量: export DEEPSEEK_API_KEY=your_key{RESET}\n")
+        sys.exit(1)
+
     chat_history = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     while True:

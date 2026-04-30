@@ -36,27 +36,45 @@ def count_tokens(text: str) -> int:
 
 
 def count_messages(messages: list) -> int:
-    """估算 messages 列表的总 token 数（含角色、工具调用等开销）"""
-    total = 0
+    """按 DeepSeek chat format 精确计算 token 数
+
+    格式: <|im_start|>role\\n{content}<|im_end|>\\n ...
+    tool_calls 格式: <|im_start|>assistant\\n{content}<|tool_calls|>...<|im_end|>\\n
+    """
+    parts = []
     for msg in messages:
+        role = msg.get("role", "user")
         content = msg.get("content", "")
+        tool_calls = msg.get("tool_calls")
+
         if isinstance(content, list):
+            # 多模态 / 多 part 消息
+            text_parts = []
             for part in content:
                 if isinstance(part, dict):
-                    total += count_tokens(str(part.get("content", "")))
+                    text_parts.append(str(part.get("content", "")))
                 else:
-                    total += count_tokens(str(part))
+                    text_parts.append(str(part))
+            content = "\n".join(text_parts)
         elif content:
-            total += count_tokens(str(content))
+            content = str(content)
+        else:
+            content = ""
 
-        # 每条消息的角色字段 + overhead
-        total += 4
+        if tool_calls:
+            # assistant 消息带 tool_calls
+            tc_parts = []
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                tc_parts.append(
+                    f"<|tool_call|>{fn.get('name', '')}\n{fn.get('arguments', '')}"
+                )
+            tc_block = "<|tool_calls|>" + "".join(tc_parts)
+            parts.append(f"<|im_start|>{role}\n{content}{tc_block}<|im_end|>\n")
+        else:
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
 
-        # tool_calls 开销
-        if msg.get("tool_calls"):
-            total += 8
-
-    return total
+    return count_tokens("".join(parts))
 
 
 if __name__ == "__main__":
